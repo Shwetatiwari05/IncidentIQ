@@ -1,0 +1,101 @@
+x-service: &service
+  build: ./services
+  image: incidentiq-service
+  volumes:
+    - ./logs:/logs
+  restart: unless-stopped
+
+services:
+  gateway:
+    <<: *service
+    container_name: gateway
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+    environment:
+      LOG_DIR: /logs
+      VERSION: ${GATEWAY_VERSION:-v1.0}
+      ORDERS_URL: http://orders:8000
+    depends_on: [orders]
+
+  orders:
+    <<: *service
+    container_name: orders
+    command: uvicorn orders.main:app --host 0.0.0.0 --port 8000
+    ports: ["8001:8000"]
+    volumes:
+      - ./logs:/logs
+      - ./data:/data
+    environment:
+      LOG_DIR: /logs
+      VERSION: ${ORDERS_VERSION:-v1.0}
+      PAYMENT_URL: http://payment:8000
+      INVENTORY_URL: http://inventory:8000
+      NOTIFICATION_URL: http://notification:8000
+      DB_PATH: ${ORDERS_DB_PATH:-/data/orders.db}
+    depends_on: [payment, inventory, notification]
+
+  payment:
+    <<: *service
+    container_name: payment
+    command: uvicorn payment.main:app --host 0.0.0.0 --port 8000
+    ports: ["8002:8000"]
+    environment:
+      LOG_DIR: /logs
+      VERSION: ${PAYMENT_VERSION:-v1.0}
+      PAY_DELAY: ${PAY_DELAY:-0}
+      PAY_ERROR_RATE: ${PAY_ERROR_RATE:-0}
+
+  inventory:
+    <<: *service
+    container_name: inventory
+    command: uvicorn inventory.main:app --host 0.0.0.0 --port 8000
+    ports: ["8003:8000"]
+    environment:
+      LOG_DIR: /logs
+      VERSION: ${INVENTORY_VERSION:-v1.0}
+      REDIS_URL: redis://redis:6379
+    depends_on: [redis]
+
+  notification:
+    <<: *service
+    container_name: notification
+    command: uvicorn notification.main:app --host 0.0.0.0 --port 8000
+    ports: ["8004:8000"]
+    environment:
+      LOG_DIR: /logs
+      VERSION: ${NOTIFICATION_VERSION:-v1.0}
+      NOTIFY_ERROR_RATE: ${NOTIFY_ERROR_RATE:-0}
+
+  load:
+    <<: *service
+    container_name: load
+    command: python load.py
+    environment:
+      GATEWAY_URL: http://gateway:8000
+      LOAD_RATE: ${LOAD_RATE:-1}
+    depends_on: [gateway]
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports: ["6379:6379"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+    ports: ["9090:9090"]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports: ["9093:9093"]
+    restart: unless-stopped
