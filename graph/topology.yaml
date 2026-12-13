@@ -1,0 +1,9 @@
+# Which service calls which. Used to build the service graph.
+services:
+  gateway:      {type: app,   team: platform, calls: [orders]}
+  orders:       {type: app,   team: checkout, calls: [payment, inventory, notification, sqlite]}
+  payment:      {type: app,   team: payments, calls: []}
+  inventory:    {type: app,   team: catalog,  calls: [redis]}
+  notification: {type: app,   team: comms,    calls: []}
+  redis:        {type: cache, team: platform, calls: []}
+  sqlite:       {type: db,    team: checkout, calls: []}
