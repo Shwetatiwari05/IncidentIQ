@@ -16,6 +16,31 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from graph import retrieval  # noqa: E402
 
+import guardrails  # noqa: E402
+
+SAFE_FIELDS = {"ts", "service", "level", "request_id", "version", "evidence_id", "path"}
+BLOCKED_TEXT = "[removed by guardrail: possible prompt injection]"
+
+
+def apply_guardrails(entries: list[dict]) -> list[dict]:
+    """Redact PII in log entries, then hide lines that look like prompt injection."""
+    for entry in entries:
+        for key, value in list(entry.items()):
+            if isinstance(value, str) and key not in SAFE_FIELDS:
+                clean, found = guardrails.redact(value)
+                if found:
+                    entry[key] = clean
+                    entry.setdefault("guardrails", []).append("pii_redacted")
+
+    texts = [" ".join(str(v) for k, v in e.items() if k not in SAFE_FIELDS) for e in entries]
+    for entry, flagged in zip(entries, guardrails.is_injection(texts)):
+        if flagged:
+            for key, value in list(entry.items()):
+                if isinstance(value, str) and key not in SAFE_FIELDS:
+                    entry[key] = BLOCKED_TEXT
+            entry.setdefault("guardrails", []).append("injection_blocked")
+    return entries
+
 LOG_DIR = ROOT / "logs"
 DEPLOYS_FILE = ROOT / "data" / "deploys.jsonl"
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
@@ -120,7 +145,7 @@ def query_logs(service: str, level: str | None = None, minutes: int = 15,
         results.append(entry)
         if len(results) >= limit:
             break
-    # Step 7: guardrails (PII redaction and prompt-injection scan) will run here.
+    results = apply_guardrails(results)
     return results
 
 
