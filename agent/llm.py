@@ -12,4 +12,4 @@ MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 def get_llm(temperature: float = 0) -> ChatGroq:
     if not os.getenv("GROQ_API_KEY"):
         raise RuntimeError("GROQ_API_KEY is missing. Add it to the .env file in the project root.")
-    return ChatGroq(model=MODEL, temperature=temperature, max_retries=2)
+    return ChatGroq(model=MODEL, temperature=temperature, max_retries=6)

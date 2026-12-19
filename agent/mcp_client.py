@@ -1,4 +1,5 @@
 """Connects the agent to the IncidentIQ MCP server and turns its tools into LLM tool definitions."""
+import json
 import re
 import sys
 from contextlib import asynccontextmanager
@@ -13,8 +14,16 @@ SERVER = ROOT / "mcp_server" / "server.py"
 READ_TOOLS = {"get_service_topology", "get_recent_deploys", "find_similar_incidents",
               "query_logs", "get_metrics"}
 WRITE_TOOLS = {"rollback_deploy", "restart_service"}
-MAX_RESULT_CHARS = 4000  # keeps each tool result small for the LLM
+MAX_RESULT_CHARS = 2500  # keeps each tool result small for the LLM
 EVIDENCE = re.compile(r'"evidence_id":\s*"([^"]+)"')
+
+
+def compact(text: str) -> str:
+    """Remove the spaces and newlines of pretty-printed JSON to save tokens."""
+    try:
+        return json.dumps(json.loads(text), separators=(",", ":"))
+    except json.JSONDecodeError:
+        return text
 
 
 class MCPTools:
@@ -37,9 +46,12 @@ class MCPTools:
     async def call(self, name: str, args: dict) -> str:
         """Run a tool on the MCP server and return its result as text."""
         result = await self.session.call_tool(name, args)
-        text = "\n".join(block.text for block in result.content if getattr(block, "text", None))
+        text = "\n".join(compact(block.text) for block in result.content
+                         if getattr(block, "text", None))
         if result.isError:
             return f"ERROR: {text}"
+        if not text:
+            return "[] (no results)"
         return text[:MAX_RESULT_CHARS]
 
 
