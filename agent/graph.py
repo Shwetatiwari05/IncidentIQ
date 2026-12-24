@@ -1,11 +1,14 @@
-"""IncidentIQ agent: a LangGraph workflow that investigates an alert with the MCP tools."""
+"""IncidentIQ agent: a LangGraph workflow that investigates an alert with the MCP tools,
+then asks a human before running any fix."""
 import json
 import operator
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from agent import prompts
@@ -50,6 +53,9 @@ class State(TypedDict, total=False):
     rca: dict
     verification: dict
     retries: int
+    proposal: dict          # the fix shown to the human
+    approved: bool          # the human's answer
+    action_result: str      # what happened when the fix ran
     report: str
 
 
@@ -88,13 +94,19 @@ def render_report(state: dict, usage: dict) -> str:
         lines.append(f"- {mark} {claim['statement']} (`{claim['evidence_id']}`)")
 
     action = rca["action"]
-    lines += ["", "## Recommended action"]
+    lines += ["", "## Action"]
     if action["tool"] == "none":
         lines.append("No automatic action recommended.")
     else:
-        lines.append(f"`{action['tool']}` on `{action['service']}`: {action['reason']} "
-                     "(needs human approval)")
-    lines += ["", f"_Budget used: {usage['tool_calls']} tool calls, {usage['seconds']} s_"]
+        lines.append(f"Suggested: `{action['tool']}` on `{action['service']}`: {action['reason']}")
+        if not check["verified"]:
+            lines.append("Not offered for approval, because the RCA is not verified.")
+        elif state.get("approved"):
+            lines.append(f"Approved by a human. Result: {state.get('action_result', '')}")
+        else:
+            lines.append("Rejected by a human. No action taken.")
+    lines += ["", f"_Budget used: {usage['tool_calls']} tool calls, "
+                  f"{usage['write_actions']} write actions, {usage['seconds']} s_"]
     return "\n".join(lines)
 
 
@@ -180,16 +192,43 @@ def build_graph(tools: MCPTools, budget: Budget):
             update["retries"] = retries + 1
         return update
 
+    async def propose(state: State):
+        """Dry-run the suggested fix so the human sees exactly what would happen."""
+        action = state["rca"]["action"]
+        args = {"service": action["service"]}
+        preview = await tools.call(action["tool"], args)  # confirm is False, so nothing changes
+        return {"proposal": {"tool": action["tool"], "args": args,
+                             "reason": action["reason"], "preview": preview}}
+
+    def approve(state: State):
+        """Pause the graph and wait for a human yes/no."""
+        answer = interrupt(state["proposal"])
+        return {"approved": bool(answer)}
+
+    async def act(state: State):
+        """Run the approved fix for real."""
+        if budget.write_actions >= budget.max_write_actions:
+            return {"action_result": "Refused: the write-action limit for this incident is used up."}
+        budget.write_actions += 1
+        proposal = state["proposal"]
+        result = await tools.call(proposal["tool"], {**proposal["args"], "confirm": True})
+        return {"action_result": result}
+
     def report(state: State):
         return {"report": render_report(state, budget.summary())}
 
+    def after_verify(state: State) -> str:
+        if state["verification"]["retry"]:
+            return "investigator"
+        if state["verification"]["verified"] and state["rca"]["action"]["tool"] != "none":
+            return "propose"
+        return "report"
+
     graph = StateGraph(State)
-    graph.add_node("plan", plan)
-    graph.add_node("investigator", investigator)
-    graph.add_node("tools", run_tools)
-    graph.add_node("conclude", conclude)
-    graph.add_node("verify", verify)
-    graph.add_node("report", report)
+    for name, node in [("plan", plan), ("investigator", investigator), ("tools", run_tools),
+                       ("conclude", conclude), ("verify", verify), ("propose", propose),
+                       ("approve", approve), ("act", act), ("report", report)]:
+        graph.add_node(name, node)
 
     graph.add_edge(START, "plan")
     graph.add_edge("plan", "investigator")
@@ -202,9 +241,12 @@ def build_graph(tools: MCPTools, budget: Budget):
         lambda s: "conclude" if s.get("budget_exhausted") else "investigator",
         ["conclude", "investigator"])
     graph.add_edge("conclude", "verify")
+    graph.add_conditional_edges("verify", after_verify, ["investigator", "propose", "report"])
+    graph.add_edge("propose", "approve")
     graph.add_conditional_edges(
-        "verify",
-        lambda s: "investigator" if s["verification"]["retry"] else "report",
-        ["investigator", "report"])
+        "approve",
+        lambda s: "act" if s["approved"] else "report",
+        ["act", "report"])
+    graph.add_edge("act", "report")
     graph.add_edge("report", END)
-    return graph.compile()
+    return graph.compile(checkpointer=InMemorySaver())
