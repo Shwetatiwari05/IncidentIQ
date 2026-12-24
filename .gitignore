@@ -5,3 +5,4 @@ __pycache__/
 logs/
 data/
 .DS_Store
+logs_old/
