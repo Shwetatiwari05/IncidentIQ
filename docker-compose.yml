@@ -80,6 +80,12 @@ services:
     container_name: redis
     ports: ["6379:6379"]
     restart: unless-stopped
+  agent-redis:
+    image: redis:7-alpine
+    container_name: agent-redis
+    ports:
+      - "6380:6379"
+    restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:latest

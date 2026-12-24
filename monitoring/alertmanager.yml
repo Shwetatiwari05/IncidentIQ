@@ -1,9 +1,12 @@
 route:
   receiver: agent
-  group_by: ["alertname", "service"]
+  group_by: ["alertname"]
   group_wait: 10s
   group_interval: 1m
   repeat_interval: 1h
 
 receivers:
-  - name: agent   # the webhook that starts the agent is added in Step 9
+  - name: agent
+    webhook_configs:
+      - url: http://host.docker.internal:8080/alerts
+        send_resolved: false
