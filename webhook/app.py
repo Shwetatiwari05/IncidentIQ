@@ -162,6 +162,10 @@ async def remember_open_problem(app: FastAPI, incident_id: str):
                 ex=OPEN_PROBLEM_SECONDS)
     await add_event(r, incident_id, f"Problem on {root} is still open; related alerts will be attached here")
 
+async def forget_seen_alerts(r):
+    """Once a problem is fixed, a repeat of the same alert is a new problem, not a duplicate."""
+    async for key in r.scan_iter("seen:*"):
+        await r.delete(key)
 
 async def attach_to_open_problem(r, alertname: str, service: str) -> str | None:
     """If this alert is explained by an open problem, attach it and return that incident's id.
@@ -175,6 +179,7 @@ async def attach_to_open_problem(r, alertname: str, service: str) -> str | None:
             continue
         if not await root_still_alerting(root):
             await r.delete(key)
+            await forget_seen_alerts(r)
             await add_event(r, problem["incident_id"], f"Problem on {root} has cleared")
             continue
         await add_event(r, problem["incident_id"],
@@ -210,6 +215,7 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
                 elif node == "act":
                     # A fix restarts a container, which causes a short burst of errors.
                     await r.set(COOLDOWN_KEY, incident_id, ex=COOLDOWN_SECONDS)
+                    await forget_seen_alerts(r)  # after the cooldown, a repeat is a new problem
                 elif node == "report":
                     await save(r, incident_id, status="completed", report=update["report"],
                                finished_at=now())
