@@ -12,12 +12,25 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, ge
 LOG_DIR = os.getenv("LOG_DIR", "../logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 
+# Log rotation: when a log file reaches this size it is renamed to <service>.log.1
+# (replacing the previous one) and a fresh file is started, so logs never grow without limit.
+MAX_LOG_BYTES = int(os.getenv("MAX_LOG_MB", "10")) * 1024 * 1024
+
 # Prometheus metrics (every service exposes these on its /metrics endpoint)
 REQUESTS = Counter("http_requests_total", "Total HTTP requests", ["service", "path", "status"])
 LATENCY = Histogram("http_request_duration_seconds", "Request latency in seconds", ["service", "path"])
 SERVICE_INFO = Gauge("service_info", "Version currently running", ["service", "version"])
 
 SKIP_PATHS = {"/metrics", "/health", "/docs", "/openapi.json"}
+
+
+def rotate_if_big(path: str):
+    """Keep at most two files per service: the current one and one older copy."""
+    try:
+        if os.path.getsize(path) >= MAX_LOG_BYTES:
+            os.replace(path, path + ".1")
+    except FileNotFoundError:
+        pass  # no file yet, nothing to rotate
 
 
 def log(service: str, level: str, msg: str, **extra):
@@ -29,7 +42,9 @@ def log(service: str, level: str, msg: str, **extra):
         "msg": msg,
         **extra,
     }
-    with open(os.path.join(LOG_DIR, f"{service}.log"), "a", encoding="utf-8") as f:
+    path = os.path.join(LOG_DIR, f"{service}.log")
+    rotate_if_big(path)
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(line) + "\n")
 
 

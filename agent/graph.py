@@ -49,6 +49,7 @@ class State(TypedDict, total=False):
     plan: str
     messages: Annotated[list, add_messages]       # new messages are appended
     evidence: Annotated[list[str], operator.add]  # every evidence_id the tools returned
+    rollbacks: Annotated[list[str], operator.add] # deploy evidence IDs that are rollbacks (fixes)
     budget_exhausted: bool
     rca: dict
     verification: dict
@@ -60,6 +61,21 @@ class State(TypedDict, total=False):
 
 
 # ---------- helpers ----------
+
+def rollback_ids(text: str) -> list[str]:
+    """Evidence IDs of deploys in a tool result whose change is a rollback."""
+    found = []
+    for line in text.splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(item, dict)
+                and str(item.get("evidence_id", "")).startswith("deploy:")
+                and "rollback" in str(item.get("change", "")).lower()):
+            found.append(item["evidence_id"])
+    return found
+
 
 def render_transcript(messages: list) -> str:
     """Turn the investigation messages into plain text for the concluder."""
@@ -117,23 +133,24 @@ def build_graph(tools: MCPTools, budget: Budget):
     investigator_llm = llm.bind_tools(tools.specs_for(READ_TOOLS))
     concluder_llm = llm.with_structured_output(RCA)
 
-    async def run_tool(name: str, args: dict) -> tuple[str, list[str]]:
+    async def run_tool(name: str, args: dict) -> tuple[str, list[str], list[str]]:
         budget.charge(name, args)
         result = await tools.call(name, args)
-        return result, evidence_ids(result)
+        return result, evidence_ids(result), rollback_ids(result)
 
     async def plan(state: State):
         alert = state["alert"]
-        topology, ev1 = await run_tool("get_service_topology", {"service": alert["service"]})
-        similar, ev2 = await run_tool("find_similar_incidents",
-                                      {"description": alert["summary"], "k": 3})
+        topology, ev1, rb1 = await run_tool("get_service_topology", {"service": alert["service"]})
+        similar, ev2, rb2 = await run_tool("find_similar_incidents",
+                                           {"description": alert["summary"], "k": 3})
         context = (f"ALERT: {json.dumps(alert)}\n\n"
                    f"DEPENDENCY GRAPH:\n{topology}\n\n"
                    f"SIMILAR PAST INCIDENTS:\n{similar}")
         reply = await llm.ainvoke([SystemMessage(prompts.PLANNER), HumanMessage(context)])
         start = HumanMessage(f"{context}\n\nINVESTIGATION PLAN:\n{reply.content}\n\n"
                              "Start the investigation.")
-        return {"plan": reply.content, "messages": [start], "evidence": ev1 + ev2}
+        return {"plan": reply.content, "messages": [start],
+                "evidence": ev1 + ev2, "rollbacks": rb1 + rb2}
 
     async def investigator(state: State):
         reply = await investigator_llm.ainvoke(
@@ -141,7 +158,7 @@ def build_graph(tools: MCPTools, budget: Budget):
         return {"messages": [reply]}
 
     async def run_tools(state: State):
-        results, evidence, exhausted = [], [], False
+        results, evidence, rollbacks, exhausted = [], [], [], False
         for call in state["messages"][-1].tool_calls:
             if exhausted:
                 content = "Skipped: investigation budget used up."
@@ -149,34 +166,41 @@ def build_graph(tools: MCPTools, budget: Budget):
                 content = f"ERROR: tool {call['name']} is not available during investigation."
             else:
                 try:
-                    content, ids = await run_tool(call["name"], call["args"])
+                    content, ids, rbs = await run_tool(call["name"], call["args"])
                     evidence += ids
+                    rollbacks += rbs
                 except BudgetExceeded as error:
                     exhausted = True
                     content = f"BUDGET EXHAUSTED ({error}). Stop and summarise your findings."
             results.append(ToolMessage(content=content, tool_call_id=call["id"], name=call["name"]))
-        return {"messages": results, "evidence": evidence, "budget_exhausted": exhausted}
+        return {"messages": results, "evidence": evidence, "rollbacks": rollbacks,
+                "budget_exhausted": exhausted}
 
     async def conclude(state: State):
         transcript = render_transcript(state["messages"])
-        rca = await concluder_llm.ainvoke([SystemMessage(prompts.CONCLUDER),
-                                           HumanMessage(transcript)])
-        return {"rca": rca.model_dump()}
+        rca = (await concluder_llm.ainvoke([SystemMessage(prompts.CONCLUDER),
+                                            HumanMessage(transcript)])).model_dump()
+        # An investigation cut short by the budget cannot be highly confident.
+        if state.get("budget_exhausted") and rca["confidence"] == "high":
+            rca["confidence"] = "medium"
+        return {"rca": rca}
 
     def verify(state: State):
         rca = state["rca"]
         seen = set(state.get("evidence", []))
+        rollbacks = set(state.get("rollbacks", []))
         cited = [c["evidence_id"] for c in rca["claims"]]
         missing = [e for e in cited if e not in seen]
+        real_deploys = [e for e in cited if e.startswith("deploy:") and e not in rollbacks]
 
         problems = []
         if not cited:
             problems.append("The conclusion cited no evidence.")
         if missing:
             problems.append(f"These evidence IDs are not in any tool result: {missing}.")
-        if rca["cause_type"] == "bad_deploy" and not any(e.startswith("deploy:") for e in cited):
-            problems.append("The cause is bad_deploy but no deploy evidence (deploy:...) was cited. "
-                            "Check get_recent_deploys.")
+        if rca["cause_type"] == "bad_deploy" and not real_deploys:
+            problems.append("The cause is bad_deploy but no deploy evidence was cited "
+                            "(a rollback is a fix, not a bad deploy). Check get_recent_deploys.")
 
         verified = not problems
         retries = state.get("retries", 0)

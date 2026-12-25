@@ -41,6 +41,7 @@ def apply_guardrails(entries: list[dict]) -> list[dict]:
             entry.setdefault("guardrails", []).append("injection_blocked")
     return entries
 
+
 LOG_DIR = ROOT / "logs"
 DEPLOYS_FILE = ROOT / "data" / "deploys.jsonl"
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
@@ -79,6 +80,41 @@ def check_service(service: str, allowed: list[str]):
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+# ---------- reading logs from the end ----------
+
+def read_backwards(path: Path, chunk_size: int = 65536):
+    """Yield (byte_offset, line) from the end of a file towards the start,
+    reading it in small chunks so a large file is never loaded whole."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        tail = b""
+        while pos > 0:
+            step = min(chunk_size, pos)
+            pos -= step
+            f.seek(pos)
+            lines = (f.read(step) + tail).split(b"\n")
+            tail = lines.pop(0)  # may be cut in the middle; finished with the next chunk
+            starts, cursor = [], pos + len(tail) + 1
+            for line in lines:
+                starts.append(cursor)
+                cursor += len(line) + 1
+            for start, line in zip(reversed(starts), reversed(lines)):
+                if line.strip():
+                    yield start, line.decode("utf-8", errors="replace")
+        if tail.strip():
+            yield 0, tail.decode("utf-8", errors="replace")
+
+
+def recent_log_lines(service: str):
+    """Log lines of a service, newest first: the current file, then the rotated one."""
+    for name, tag in ((f"{service}.log", service), (f"{service}.log.1", f"{service}.1")):
+        path = LOG_DIR / name
+        if path.exists():
+            for offset, line in read_backwards(path):
+                yield f"log:{tag}:{offset}", line
 
 
 # ---------- read tools ----------
@@ -123,30 +159,27 @@ def query_logs(service: str, level: str | None = None, minutes: int = 15,
     check_service(service, APP_SERVICES)
     minutes = max(1, min(minutes, 120))
     limit = max(1, min(limit, 50))
-    path = LOG_DIR / f"{service}.log"
-    if not path.exists():
-        return []
-
     since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
-    lines = path.read_text(encoding="utf-8").splitlines()
+
     results = []
-    for number in range(len(lines) - 1, -1, -1):  # newest lines are at the end
+    for evidence_id, line in recent_log_lines(service):
         try:
-            entry = json.loads(lines[number])
+            entry = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if "ts" not in entry:
+            continue
         if datetime.fromisoformat(entry["ts"]) < since:
-            break
+            break  # everything further back is older still
         if level and entry.get("level") != level.upper():
             continue
         if contains and contains.lower() not in json.dumps(entry).lower():
             continue
-        entry["evidence_id"] = f"log:{service}:{number + 1}"
+        entry["evidence_id"] = evidence_id
         results.append(entry)
         if len(results) >= limit:
             break
-    results = apply_guardrails(results)
-    return results
+    return apply_guardrails(results)
 
 
 @mcp.tool()
