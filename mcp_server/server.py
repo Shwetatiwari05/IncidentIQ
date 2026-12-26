@@ -1,4 +1,5 @@
 """IncidentIQ MCP server: the tools the agent uses to investigate incidents.
+Everything about the watched system comes from the system file (see config.py).
 
 Run: python mcp_server/server.py   (stdio transport)
 """
@@ -14,9 +15,11 @@ from mcp.server.fastmcp import FastMCP
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import config  # noqa: E402
+import guardrails  # noqa: E402
 from graph import retrieval  # noqa: E402
 
-import guardrails  # noqa: E402
+CFG = config.load()
 
 SAFE_FIELDS = {"ts", "service", "level", "request_id", "version", "evidence_id", "path"}
 BLOCKED_TEXT = "[removed by guardrail: possible prompt injection]"
@@ -42,33 +45,19 @@ def apply_guardrails(entries: list[dict]) -> list[dict]:
     return entries
 
 
-LOG_DIR = ROOT / "logs"
-DEPLOYS_FILE = ROOT / "data" / "deploys.jsonl"
-PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
+# ---------- system details (from the system file) ----------
 
-APP_SERVICES = ["gateway", "orders", "payment", "inventory", "notification"]
-ALL_SERVICES = APP_SERVICES + ["redis", "sqlite"]
-VERSION_VAR = {  # services that have versions and can be rolled back
-    "payment": "PAYMENT_VERSION",
-    "orders": "ORDERS_VERSION",
-    "notification": "NOTIFICATION_VERSION",
-}
-RESTARTABLE = APP_SERVICES + ["redis"]
+LOG_DIR = ROOT / CFG["logs"]["dir"]
+DEPLOYS_FILE = ROOT / CFG["deploys_file"]
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", CFG["prometheus_url"])
 
-METRIC_QUERIES = {
-    "p95_latency": (
-        'histogram_quantile(0.95, sum by (le) '
-        '(rate(http_request_duration_seconds_bucket{{service="{s}"}}[{w}])))', "seconds"),
-    "error_rate": (
-        'sum(rate(http_requests_total{{service="{s}",status=~"5.."}}[{w}])) '
-        '/ sum(rate(http_requests_total{{service="{s}"}}[{w}]))', "ratio (0-1)"),
-    "request_rate": (
-        'sum(rate(http_requests_total{{service="{s}"}}[{w}]))', "requests per second"),
-    "cache_hit_rate": (
-        'sum(rate(cache_requests_total{{service="{s}",result="hit"}}[{w}])) '
-        '/ sum(rate(cache_requests_total{{service="{s}"}}[{w}]))', "ratio (0-1)"),
-    "up": ('max(up{{service="{s}"}})', "1 = reachable, 0 = down"),
-}
+APP_SERVICES = CFG["app_services"]
+ALL_SERVICES = list(CFG["services"])
+VERSION_VAR = CFG["actions"].get("rollback", {})   # services that can be rolled back
+RESTARTABLE = CFG["actions"].get("restart", [])
+METRICS = CFG["metrics"]
+METRIC_LIST = ", ".join(f"{name} ({m['note']})" if m.get("note") else name
+                        for name, m in METRICS.items())
 
 mcp = FastMCP("incidentiq")
 
@@ -182,17 +171,15 @@ def query_logs(service: str, level: str | None = None, minutes: int = 15,
     return apply_guardrails(results)
 
 
-@mcp.tool()
+@mcp.tool(description=f"Get the current value of a metric for an app service from Prometheus. "
+                      f"metric: one of {METRIC_LIST}.")
 def get_metrics(service: str, metric: str, minutes: int = 5) -> dict:
-    """Get the current value of a metric for an app service from Prometheus.
-    metric: p95_latency, error_rate, request_rate, cache_hit_rate (inventory only) or up."""
     check_service(service, APP_SERVICES)
-    if metric not in METRIC_QUERIES:
-        raise ValueError(f"Unknown metric '{metric}'. Valid options: {', '.join(METRIC_QUERIES)}")
+    if metric not in METRICS:
+        raise ValueError(f"Unknown metric '{metric}'. Valid options: {', '.join(METRICS)}")
     minutes = max(1, min(minutes, 60))
 
-    template, unit = METRIC_QUERIES[metric]
-    promql = template.format(s=service, w=f"{minutes}m")
+    promql = METRICS[metric]["query"].replace("$service", service).replace("$window", f"{minutes}m")
     response = httpx.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": promql}, timeout=5)
     response.raise_for_status()
     result = response.json()["data"]["result"]
@@ -202,10 +189,12 @@ def get_metrics(service: str, metric: str, minutes: int = 5) -> dict:
         raw = float(result[0]["value"][1])
         value = None if raw != raw else round(raw, 4)  # NaN means no traffic in the window
     return {"service": service, "metric": metric, "window_minutes": minutes,
-            "value": value, "unit": unit, "evidence_id": f"metric:{service}:{metric}"}
+            "value": value, "unit": METRICS[metric]["unit"],
+            "evidence_id": f"metric:{service}:{metric}"}
 
 
 # ---------- write tools (need human approval) ----------
+# actions.type is checked in config.py; only docker_compose is supported for now.
 
 @mcp.tool()
 def rollback_deploy(service: str, version: str = "v1.0", confirm: bool = False) -> dict:

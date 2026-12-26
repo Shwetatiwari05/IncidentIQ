@@ -1,10 +1,12 @@
 """Builds the knowledge graph from scratch. Run: python graph/seed.py"""
+import sys
 from pathlib import Path
-
-import yaml
 
 from retrieval import embed, query, sync_deploys
 from seed_data import INCIDENTS, RUNBOOKS
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import config  # noqa: E402
 
 TOPOLOGY = Path(__file__).with_name("topology.yaml")
 
@@ -17,7 +19,7 @@ def main():
               f"FOR (n:{label}) REQUIRE n.{key} IS UNIQUE")
 
     print("Adding services...")
-    services = yaml.safe_load(TOPOLOGY.read_text())["services"]
+    services = config.load()["services"]
     for name, info in services.items():
         query("MERGE (s:Service {name: $name}) SET s.type = $type, s.team = $team",
               name=name, type=info["type"], team=info["team"])

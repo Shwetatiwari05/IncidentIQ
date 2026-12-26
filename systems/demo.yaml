@@ -1,0 +1,60 @@
+# Everything IncidentIQ needs to know about the system it watches.
+# To watch another system, copy this file and change the values.
+name: Demo shop
+
+prometheus_url: http://localhost:9090
+alertmanager_url: http://localhost:9093
+
+logs:
+  dir: logs                      # one JSON log file per service: logs/<service>.log
+deploys_file: data/deploys.jsonl # deploy history
+
+# Services with logs and HTTP metrics (the agent can query these)
+app_services: [gateway, orders, payment, inventory, notification]
+
+# When several alerts fire at once, start from the service closest to users
+alert_order: [gateway, orders, payment, inventory, notification, redis]
+
+# PromQL for each metric. $service and $window are filled in by the tool.
+metrics:
+  p95_latency:
+    unit: seconds
+    query: >-
+      histogram_quantile(0.95, sum by (le)
+      (rate(http_request_duration_seconds_bucket{service="$service"}[$window])))
+  error_rate:
+    unit: ratio (0-1)
+    query: >-
+      sum(rate(http_requests_total{service="$service",status=~"5.."}[$window]))
+      / sum(rate(http_requests_total{service="$service"}[$window]))
+  request_rate:
+    unit: requests per second
+    query: sum(rate(http_requests_total{service="$service"}[$window]))
+  cache_hit_rate:
+    unit: ratio (0-1)
+    note: inventory only
+    query: >-
+      sum(rate(cache_requests_total{service="$service",result="hit"}[$window]))
+      / sum(rate(cache_requests_total{service="$service"}[$window]))
+  up:
+    unit: 1 = reachable, 0 = down
+    query: max(up{service="$service"})
+
+# How fixes are applied
+actions:
+  type: docker_compose
+  rollback:                      # service -> env var that sets its version
+    payment: PAYMENT_VERSION
+    orders: ORDERS_VERSION
+    notification: NOTIFICATION_VERSION
+  restart: [gateway, orders, payment, inventory, notification, redis]
+
+# Services and who calls whom (used to build the Neo4j graph)
+services:
+  gateway:      {type: app,   team: platform, calls: [orders]}
+  orders:       {type: app,   team: checkout, calls: [payment, inventory, notification, sqlite]}
+  payment:      {type: app,   team: payments, calls: []}
+  inventory:    {type: app,   team: catalog,  calls: [redis]}
+  notification: {type: app,   team: comms,    calls: []}
+  redis:        {type: cache, team: platform, calls: []}
+  sqlite:       {type: db,    team: checkout, calls: []}

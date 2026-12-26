@@ -20,10 +20,12 @@ from pydantic import BaseModel
 from agent.graph import build_graph
 from agent.mcp_client import connect
 from guardrails import Budget
+import config
 
 # The agent keeps its own Redis, separate from the shop's Redis that chaos tests can stop.
+CFG = config.load()
 REDIS_URL = os.getenv("AGENT_REDIS_URL", "redis://localhost:6380/0")
-ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", "http://localhost:9093")
+ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", CFG["alertmanager_url"])
 
 DEDUP_SECONDS = 900          # do not investigate the same alert on the same service twice in 15 min
 COOLDOWN_SECONDS = 300       # after a fix, ignore new alerts for 5 min (a fix causes a short blip)
@@ -33,7 +35,7 @@ OPEN_PROBLEM_SECONDS = 900   # remember an unresolved root cause for 15 min
 QUEUE_KEY = "alert_queue"
 COOLDOWN_KEY = "cooldown"
 
-SERVICE_ORDER = ["gateway", "orders", "payment", "inventory", "notification", "redis"]
+SERVICE_ORDER = CFG["alert_order"]
 SUMMARIES = {
     "HighLatency": "p95 latency of {s} is above 1 second",
     "HighErrorRate": "more than 5% of requests to {s} fail with 5xx errors",
