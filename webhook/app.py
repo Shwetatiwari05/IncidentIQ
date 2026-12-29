@@ -17,18 +17,19 @@ from fastapi import FastAPI, HTTPException
 from langgraph.types import Command
 from pydantic import BaseModel
 
+import config
 from agent.graph import build_graph
 from agent.mcp_client import connect
 from guardrails import Budget
-import config
+
+CFG = config.load()
 
 # The agent keeps its own Redis, separate from the shop's Redis that chaos tests can stop.
-CFG = config.load()
 REDIS_URL = os.getenv("AGENT_REDIS_URL", "redis://localhost:6380/0")
 ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", CFG["alertmanager_url"])
 
 DEDUP_SECONDS = 900          # do not investigate the same alert on the same service twice in 15 min
-COOLDOWN_SECONDS = 300       # after a fix, ignore new alerts for 5 min (a fix causes a short blip)
+COOLDOWN_SECONDS = 300       # after a fix, hold new alerts for 5 min (a fix causes a short blip)
 APPROVAL_TIMEOUT = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "600"))  # auto-reject after 10 min
 QUEUE_MAX_AGE = 900          # queued alerts older than 15 min are dropped
 OPEN_PROBLEM_SECONDS = 900   # remember an unresolved root cause for 15 min
@@ -80,6 +81,12 @@ async def load(r, incident_id: str) -> dict:
 async def get_status(r, incident_id: str) -> str | None:
     raw = await r.hget(f"incident:{incident_id}", "status")
     return json.loads(raw) if raw else None
+
+
+async def queue_alerts(r, candidates: list[tuple[str, str]]):
+    for name, service in candidates:
+        await r.rpush(QUEUE_KEY, json.dumps({"alertname": name, "service": service,
+                                             "queued_at": time.time()}))
 
 
 def describe(node: str, update: dict) -> list[str]:
@@ -144,15 +151,17 @@ async def root_still_alerting(root: str) -> bool:
 # ---------- grouping alerts under an open problem ----------
 
 async def remember_open_problem(app: FastAPI, incident_id: str):
-    """After an incident ends, remember its root cause if the problem was not fixed,
+    """After an incident ends, remember its root cause if a fix was needed but not applied,
     so alerts caused by the same problem join this incident instead of starting new ones."""
     r = app.state.redis
     incident = await load(r, incident_id)
     rca, check = incident.get("rca"), incident.get("verification") or {}
     if not rca or not check.get("verified") or rca.get("cause_type") == "unknown":
         return  # only trust verified conclusions
+    if (rca.get("action") or {}).get("tool", "none") == "none":
+        return  # nothing needed fixing, so there is no open problem to group alerts under
     root = rca["root_cause_service"]
-    if incident.get("approved") and rca["action"]["tool"] != "none":
+    if incident.get("approved"):
         await r.delete(f"open:{root}")  # the fix ran, so the problem is closed
         return
     try:
@@ -164,10 +173,12 @@ async def remember_open_problem(app: FastAPI, incident_id: str):
                 ex=OPEN_PROBLEM_SECONDS)
     await add_event(r, incident_id, f"Problem on {root} is still open; related alerts will be attached here")
 
+
 async def forget_seen_alerts(r):
     """Once a problem is fixed, a repeat of the same alert is a new problem, not a duplicate."""
     async for key in r.scan_iter("seen:*"):
         await r.delete(key)
+
 
 async def attach_to_open_problem(r, alertname: str, service: str) -> str | None:
     """If this alert is explained by an open problem, attach it and return that incident's id.
@@ -196,9 +207,9 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
     """Run (or resume) an incident's graph until it finishes or pauses for approval."""
     r = app.state.redis
     graph = graphs[incident_id]
-    config = {"configurable": {"thread_id": incident_id}, "recursion_limit": 60}
+    config_ = {"configurable": {"thread_id": incident_id}, "recursion_limit": 60}
     try:
-        async for chunk in graph.astream(inputs, config=config, stream_mode="updates"):
+        async for chunk in graph.astream(inputs, config=config_, stream_mode="updates"):
             for node, update in chunk.items():
                 if node == "__interrupt__":
                     await save(r, incident_id, status="awaiting_approval", proposal=update[0].value)
@@ -218,6 +229,7 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
                     # A fix restarts a container, which causes a short burst of errors.
                     await r.set(COOLDOWN_KEY, incident_id, ex=COOLDOWN_SECONDS)
                     await forget_seen_alerts(r)  # after the cooldown, a repeat is a new problem
+                    spawn(check_queue_after_cooldown(app))
                 elif node == "report":
                     await save(r, incident_id, status="completed", report=update["report"],
                                finished_at=now())
@@ -244,6 +256,13 @@ async def approval_timeout(app: FastAPI, incident_id: str):
                      f"No answer in {APPROVAL_TIMEOUT // 60} minutes, rejected automatically")
 
 
+async def check_queue_after_cooldown(app: FastAPI, delay: float = COOLDOWN_SECONDS + 5):
+    """Alerts that arrived during the cooldown are held, not dropped: look at them once it ends.
+    A blip from the fix has cleared by then; an alert that is still firing is a real new problem."""
+    await asyncio.sleep(delay)
+    await process_queue(app)
+
+
 async def start_incident(app: FastAPI, alertname: str, service: str) -> str:
     r = app.state.redis
     incident_id = f"IQ-{datetime.now():%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
@@ -261,6 +280,8 @@ async def process_queue(app: FastAPI):
     """Start the next queued alert that still needs an investigation."""
     r = app.state.redis
     while not graphs:
+        if await r.exists(COOLDOWN_KEY):
+            return  # keep the queue; check_queue_after_cooldown looks again when it ends
         raw = await r.lpop(QUEUE_KEY)
         if raw is None:
             return
@@ -268,8 +289,6 @@ async def process_queue(app: FastAPI):
         name, service = item["alertname"], item["service"]
         if time.time() - item["queued_at"] > QUEUE_MAX_AGE:
             reason = "too old"
-        elif await r.exists(COOLDOWN_KEY):
-            reason = "cooldown after a fix"
         elif not await still_firing(name, service):
             reason = "no longer firing"
         elif related := await attach_to_open_problem(r, name, service):
@@ -300,6 +319,9 @@ async def lifespan(app: FastAPI):
         await tools.call("find_similar_incidents", {"description": "warm up", "k": 1})
         await tools.call("query_logs", {"service": "payment", "limit": 1})
         app.state.tools = tools
+        ttl = await r.ttl(COOLDOWN_KEY)
+        if ttl > 0:  # a cooldown from before a restart: still check the queue when it ends
+            spawn(check_queue_after_cooldown(app, ttl + 5))
         print("IncidentIQ is ready for alerts")
         yield
     await r.aclose()
@@ -319,7 +341,7 @@ class ManualAlert(BaseModel):
 
 @app.post("/alerts")
 async def receive_alerts(payload: dict):
-    """Alertmanager webhook: investigate one firing alert, or queue it if busy."""
+    """Alertmanager webhook: investigate one firing alert, or queue it if busy or cooling down."""
     r = app.state.redis
     candidates = []
     for alert in payload.get("alerts", []):
@@ -329,17 +351,18 @@ async def receive_alerts(payload: dict):
             candidates.append((name, service))
     if not candidates:
         return {"started": None, "reason": "no firing alerts that IncidentIQ handles"}
-    if await r.exists(COOLDOWN_KEY):
-        return {"started": None, "reason": "cooldown: a fix was just applied"}
 
     # One problem often fires alerts on several services; start from the one closest to users,
     # because the agent follows dependencies downward from there.
     candidates.sort(key=lambda c: SERVICE_ORDER.index(c[1]) if c[1] in SERVICE_ORDER else 99)
 
+    if await r.exists(COOLDOWN_KEY):  # a fix was just applied: hold the alerts, check them later
+        await queue_alerts(r, candidates)
+        return {"started": None, "queued": len(candidates),
+                "reason": "cooldown after a fix: these alerts are checked again when it ends"}
+
     if graphs:  # busy: keep the alerts and look at them when the current incident ends
-        for name, service in candidates:
-            await r.rpush(QUEUE_KEY, json.dumps({"alertname": name, "service": service,
-                                                 "queued_at": time.time()}))
+        await queue_alerts(r, candidates)
         return {"started": None, "queued": len(candidates),
                 "reason": f"incident {next(iter(graphs))} is in progress"}
 

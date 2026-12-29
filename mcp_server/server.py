@@ -58,6 +58,7 @@ RESTARTABLE = CFG["actions"].get("restart", [])
 METRICS = CFG["metrics"]
 METRIC_LIST = ", ".join(f"{name} ({m['note']})" if m.get("note") else name
                         for name, m in METRICS.items())
+NO_METRICS = ", ".join(s for s in ALL_SERVICES if s not in APP_SERVICES) or "none"
 
 mcp = FastMCP("incidentiq")
 
@@ -124,7 +125,16 @@ def get_recent_deploys(service: str, minutes: int = 60) -> list[dict]:
     check_service(service, ALL_SERVICES)
     minutes = max(1, min(minutes, 1440))
     deploys = retrieval.get_recent_deploys(service, minutes)
+    if not deploys:  # "nothing was deployed" is evidence too, so it gets an ID the agent can cite
+        return [{"result": f"no deploys in the last {minutes} minutes on {service} "
+                           "or the services it depends on",
+                 "evidence_id": f"deploys:{service}:none"}]
+    latest = {}  # the newest deploy of each service is the one running now
     for d in deploys:
+        if d["service"] not in latest or d["ts"] > latest[d["service"]]["ts"]:
+            latest[d["service"]] = d
+    for d in deploys:
+        d["live"] = d is latest[d["service"]]  # False: already replaced, e.g. rolled back
         d["evidence_id"] = f'deploy:{d["service"]}:{d["version"]}'
     return deploys
 
@@ -140,11 +150,11 @@ def find_similar_incidents(description: str, k: int = 3) -> list[dict]:
     return incidents
 
 
-@mcp.tool()
+@mcp.tool(description=f"Return recent log lines of an app service ({', '.join(APP_SERVICES)}), "
+                      "newest first. Optional filters: level (INFO, WARN, ERROR), time window "
+                      "in minutes, and text the line must contain.")
 def query_logs(service: str, level: str | None = None, minutes: int = 15,
                contains: str | None = None, limit: int = 30) -> list[dict]:
-    """Return recent log lines of an app service, newest first.
-    Optional filters: level (INFO, WARN, ERROR), time window in minutes, and text it must contain."""
     check_service(service, APP_SERVICES)
     minutes = max(1, min(minutes, 120))
     limit = max(1, min(limit, 50))
@@ -168,11 +178,16 @@ def query_logs(service: str, level: str | None = None, minutes: int = 15,
         results.append(entry)
         if len(results) >= limit:
             break
+    if not results:  # "no matching lines" is evidence too, so it gets an ID the agent can cite
+        tag = (level or "any").upper()
+        return [{"result": f"no {tag} log lines in the last {minutes} minutes",
+                 "service": service, "evidence_id": f"logs:{service}:{tag}:none"}]
     return apply_guardrails(results)
 
 
-@mcp.tool(description=f"Get the current value of a metric for an app service from Prometheus. "
-                      f"metric: one of {METRIC_LIST}.")
+@mcp.tool(description=f"Get the current value of a metric for an app service "
+                      f"({', '.join(APP_SERVICES)}) from Prometheus. metric: one of {METRIC_LIST}. "
+                      f"These have no metrics: {NO_METRICS}; check the services that call them instead.")
 def get_metrics(service: str, metric: str, minutes: int = 5) -> dict:
     check_service(service, APP_SERVICES)
     if metric not in METRICS:

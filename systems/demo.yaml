@@ -25,7 +25,7 @@ metrics:
   error_rate:
     unit: ratio (0-1)
     query: >-
-      sum(rate(http_requests_total{service="$service",status=~"5.."}[$window]))
+      (sum(rate(http_requests_total{service="$service",status=~"5.."}[$window])) or vector(0))
       / sum(rate(http_requests_total{service="$service"}[$window]))
   request_rate:
     unit: requests per second
@@ -34,7 +34,7 @@ metrics:
     unit: ratio (0-1)
     note: inventory only
     query: >-
-      sum(rate(cache_requests_total{service="$service",result="hit"}[$window]))
+      (sum(rate(cache_requests_total{service="$service",result="hit"}[$window])) or vector(0))
       / sum(rate(cache_requests_total{service="$service"}[$window]))
   up:
     unit: 1 = reachable, 0 = down

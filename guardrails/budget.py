@@ -9,7 +9,7 @@ class BudgetExceeded(Exception):
 
 
 class Budget:
-    def __init__(self, max_tool_calls: int = 15, max_write_actions: int = 1, max_seconds: int = 300):
+    def __init__(self, max_tool_calls: int = 20, max_write_actions: int = 1, max_seconds: int = 300):
         self.max_tool_calls = max_tool_calls
         self.max_write_actions = max_write_actions
         self.max_seconds = max_seconds
