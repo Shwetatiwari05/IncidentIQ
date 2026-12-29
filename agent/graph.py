@@ -5,6 +5,7 @@ import operator
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -197,25 +198,35 @@ def build_graph(tools: MCPTools, budget: Budget):
     done_calls: set[str] = set()   # tool calls already made in this incident
     repeats = {"count": 0}
 
-    async def run_tool(name: str, args: dict) -> tuple[str, list[str], list[str]]:
+    async def run_tool(name: str, args: dict, config: RunnableConfig | None = None
+                       ) -> tuple[str, list[str], list[str]]:
         budget.charge(name, args)
-        result = await tools.call(name, args)
+
+        async def call(tool_args: dict) -> str:
+            return await tools.call(name, tool_args)
+
+        # Run the call as a named step so tracing (Langfuse) shows each tool call with its
+        # input, output and time, nested under the node that made it.
+        step_config = {**(config or {}), "run_name": f"tool: {name}"}
+        result = await RunnableLambda(call).ainvoke(args, step_config)
         done_calls.add(call_key(name, args))
         return result, evidence_ids(result), rollback_ids(result)
 
-    async def plan(state: State):
+    async def plan(state: State, config: RunnableConfig):
         alert = state["alert"]
         service = alert["service"]
-        topology, ev1, rb1 = await run_tool("get_service_topology", {"service": service})
+        topology, ev1, rb1 = await run_tool("get_service_topology", {"service": service}, config)
         similar, ev2, rb2 = await run_tool("find_similar_incidents",
-                                           {"description": alert["summary"], "k": 3})
+                                           {"description": alert["summary"], "k": 3}, config)
         # Triage: the two checks every investigation needs, done by code so the LLM
         # can't pick a wrong service name or a too-short window.
         signal, ev3, rb3 = "", [], []
         if alert["alertname"] in ALERT_SIGNAL:
             signal, ev3, rb3 = await run_tool(
-                "get_metrics", {"service": service, "metric": ALERT_SIGNAL[alert["alertname"]]})
-        deploys, ev4, rb4 = await run_tool("get_recent_deploys", {"service": service, "minutes": 60})
+                "get_metrics", {"service": service, "metric": ALERT_SIGNAL[alert["alertname"]]},
+                config)
+        deploys, ev4, rb4 = await run_tool("get_recent_deploys", {"service": service, "minutes": 60},
+                                           config)
 
         context = (f"ALERT: {json.dumps(alert)}\n\n"
                    f"DEPENDENCY GRAPH:\n{topology}\n\n"
@@ -233,7 +244,7 @@ def build_graph(tools: MCPTools, budget: Budget):
             [SystemMessage(prompts.INVESTIGATOR)] + state["messages"])
         return {"messages": [reply]}
 
-    async def run_tools(state: State):
+    async def run_tools(state: State, config: RunnableConfig):
         results, evidence, rollbacks = [], [], []
         exhausted = stopped = False
         for call in state["messages"][-1].tool_calls:
@@ -251,7 +262,7 @@ def build_graph(tools: MCPTools, budget: Budget):
                     content += " Too many repeated calls: stop and summarise your findings."
             else:
                 try:
-                    content, ids, rbs = await run_tool(call["name"], call["args"])
+                    content, ids, rbs = await run_tool(call["name"], call["args"], config)
                     evidence += ids
                     rollbacks += rbs
                 except BudgetExceeded as error:

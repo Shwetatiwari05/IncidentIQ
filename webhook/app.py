@@ -18,6 +18,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 import config
+from agent import tracing
 from agent.graph import build_graph
 from agent.mcp_client import connect
 from guardrails import Budget
@@ -207,7 +208,10 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
     """Run (or resume) an incident's graph until it finishes or pauses for approval."""
     r = app.state.redis
     graph = graphs[incident_id]
-    config_ = {"configurable": {"thread_id": incident_id}, "recursion_limit": 60}
+    alert = json.loads(await r.hget(f"incident:{incident_id}", "alert"))
+    step = "after approval" if isinstance(inputs, Command) else "investigation"
+    config_ = {"configurable": {"thread_id": incident_id}, "recursion_limit": 60,
+               **tracing.run_config(incident_id, alert, step)}  # empty without Langfuse keys
     try:
         async for chunk in graph.astream(inputs, config=config_, stream_mode="updates"):
             for node, update in chunk.items():
@@ -215,6 +219,7 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
                     await save(r, incident_id, status="awaiting_approval", proposal=update[0].value)
                     await add_event(r, incident_id, "Waiting for human approval")
                     spawn(approval_timeout(app, incident_id))
+                    await asyncio.to_thread(tracing.flush)
                     return  # the graph stays in memory until someone approves, rejects or it times out
                 update = update or {}
                 for text in describe(node, update):
@@ -237,6 +242,7 @@ async def run_graph(app: FastAPI, incident_id: str, inputs):
     except Exception as error:  # keep the server alive and record what went wrong
         await save(r, incident_id, status="failed", error=repr(error), finished_at=now())
         await add_event(r, incident_id, f"Failed: {error!r}")
+    await asyncio.to_thread(tracing.flush)  # send this run's trace to Langfuse now
     graphs.pop(incident_id, None)
     await process_queue(app)  # this incident is done: look at alerts that arrived meanwhile
 
