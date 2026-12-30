@@ -68,7 +68,8 @@ Rules:
   is usually the one being called.
 - cause_type dependency_down or service_crash needs evidence that a service is down or failing:
   up 0, ERROR logs from or about it, or (for a cache) a dropped cache hit rate on its caller.
-- action: rollback_deploy only for a bad deploy on payment, orders or notification (name that service);
+- action: rollback_deploy when the cause is a bad_deploy or a bad_config that came with a live deploy
+  on payment, orders or notification (name that service), because rolling back undoes that change;
   restart_service only if a service or redis is down or not reachable; otherwise none.
 - confidence is high only if metrics, logs and deploys or the graph agree.
   If the evidence is thin or the investigation was cut short, use medium or low."""
