@@ -83,8 +83,11 @@ services:
   agent-redis:
     image: redis:7-alpine
     container_name: agent-redis
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6380:6379"
+    volumes:
+      - agent_redis_data:/data
     restart: unless-stopped
 
   prometheus:
@@ -117,3 +120,4 @@ services:
     restart: unless-stopped
 volumes:
   neo4j_data:
+  agent_redis_data:
