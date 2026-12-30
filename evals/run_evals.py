@@ -14,7 +14,8 @@ Usage (from the project root):
     python evals/run_evals.py --summary                 # only rebuild the results table
 
 Resumable: every run is saved to evals/results.jsonl as soon as it finishes. If the LLM rate
-limit is reached, the script stops; run the same command later and it does only what is missing.
+limit is reached, the script waits until the limit resets and repeats that run, so it can run
+unattended (use --no-wait to stop instead). Running the same command again does only what is missing.
 """
 import argparse
 import json
@@ -23,7 +24,7 @@ import statistics
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -69,6 +70,18 @@ SCENARIOS = {
 
 class RateLimited(Exception):
     pass
+
+
+class RunFailed(Exception):
+    pass
+
+def retry_after(error: str) -> float:
+    """Seconds to wait, from a message like 'Please try again in 1h2m3.5s' (default 15 min)."""
+    match = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", error)
+    if not match or not any(match.groups()):
+        return 900
+    hours, minutes, secs = (float(g) if g else 0 for g in match.groups())
+    return hours * 3600 + minutes * 60 + secs
 
 
 # ---------- talking to the system ----------
@@ -154,6 +167,8 @@ def investigate(alertname: str, service: str) -> dict:
             error = str(incident.get("error", ""))
             if status == "failed" and ("rate limit" in error.lower() or "429" in error):
                 raise RateLimited(error)
+            if status == "failed":
+                raise RunFailed(error)  # the agent didn't run properly: not a result to score
             return incident
         time.sleep(5)
     raise TimeoutError(f"incident {incident_id} did not finish in {MAX_RUN}s")
@@ -240,6 +255,18 @@ def write_report():
     print("\n" + text + f"\n\nSaved to {REPORT.relative_to(ROOT)}")
 
 
+def run_scenario(scenario: str) -> dict:
+    """Reset, break the system, investigate, and score one run."""
+    wait_until_idle()
+    chaos("reset")
+    wait_until_healthy()
+    chaos(scenario)
+    print(f"    broken; waiting {WAIT_AFTER_BREAK}s for the metrics")
+    time.sleep(WAIT_AFTER_BREAK)
+    alertname, service = SCENARIOS[scenario]["alert"]
+    return score(scenario, investigate(alertname, service))
+
+
 # ---------- main ----------
 
 def main():
@@ -247,6 +274,8 @@ def main():
     parser.add_argument("--runs", type=int, default=2, help="runs per scenario (default 2)")
     parser.add_argument("--only", nargs="*", choices=list(SCENARIOS), help="only these scenarios")
     parser.add_argument("--summary", action="store_true", help="only rebuild the results table")
+    parser.add_argument("--no-wait", action="store_true",
+                        help="stop at the LLM rate limit instead of waiting for it to reset")
     args = parser.parse_args()
 
     if args.summary:
@@ -273,14 +302,28 @@ def main():
     try:
         for i, (scenario, n) in enumerate(todo, 1):
             print(f"\n[{i}/{len(todo)}] {scenario}, run {n + 1}")
-            wait_until_idle()
-            chaos("reset")
-            wait_until_healthy()
-            chaos(scenario)
-            print(f"    broken; waiting {WAIT_AFTER_BREAK}s for the metrics")
-            time.sleep(WAIT_AFTER_BREAK)
-            alertname, service = SCENARIOS[scenario]["alert"]
-            result = score(scenario, investigate(alertname, service))
+            failures = 0
+            while True:  # repeat the run if the LLM rate limit or a failure interrupts it
+                try:
+                    result = run_scenario(scenario)
+                    break
+                except RateLimited as error:
+                    if args.no_wait:
+                        raise
+                    wait = retry_after(str(error)) + 60
+                    if "per day" in str(error):  # the daily limit refills slowly: wait for a full run's worth
+                        wait = max(wait, 3 * 3600)
+                    resume = datetime.now() + timedelta(seconds=wait)
+                    print(f"    LLM rate limit reached; waiting until {resume:%H:%M} and repeating this run")
+                    chaos("reset")
+                    time.sleep(wait)
+                except RunFailed as error:
+                    failures += 1
+                    if failures >= 15:
+                        sys.exit(f"    this run keeps failing ({error}); stopping")
+                    print(f"    run failed ({error}); waiting 2 min and repeating it")
+                    chaos("reset")
+                    time.sleep(120)
             with open(RESULTS, "a", encoding="utf-8") as f:
                 f.write(json.dumps(result) + "\n")
             mark = "OK" if result["root_ok"] and result["action_ok"] else "WRONG"
@@ -288,7 +331,7 @@ def main():
                   f"fix {result['suggested_action']}, {result['time_to_rca_s']}s, "
                   f"{result['tool_calls']} tool calls")
     except RateLimited:
-        print("\nThe LLM rate limit was reached. Results so far are saved; "
+        print("\nThe LLM rate limit was reached (--no-wait). Results so far are saved; "
               "run the same command later to continue.")
     finally:
         chaos("reset")
