@@ -10,9 +10,14 @@ Built with **LangGraph**, **MCP**, **Neo4j Graph RAG**, **Prometheus**, **guardr
 
 ![IncidentIQ demo: an alert is investigated, the fix is approved and applied](docs/demo/incidentiq-demo.gif)
 
-*Shown at 3x speed. The full 1.5-minute demo is below, or see the [screenshots](docs/screenshots).*
+*Shown at 3x speed. More in the [screenshots](docs/screenshots).*
+
+<details>
+<summary><b>▶ Watch the full 1.5-minute demo</b></summary>
 
 https://github.com/user-attachments/assets/40e34f42-9974-4705-ac9a-ef21ef53bbc4
+
+</details>
 
 ---
 
