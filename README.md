@@ -6,7 +6,11 @@ Built with **LangGraph**, **MCP**, **Neo4j Graph RAG**, **Prometheus**, **guardr
 
 **Results:** 16 of 16 evaluation runs correct across 8 failure scenarios (right root cause and right fix), **0 wrong fixes offered**, median **52 s** from alert to root cause. [Details](#evaluation)
 
-<!-- Add a dashboard screenshot or demo GIF here, e.g. docs/dashboard.png -->
+## Demo
+
+![IncidentIQ demo: an alert is investigated, the fix is approved and applied](docs/demo/incidentiq-demo.gif)
+
+*Shown at 3x speed. [Watch the full 1.5-minute demo video](docs/demo/incidentiq-demo.mp4) or see the [screenshots](docs/screenshots).*
 
 ---
 
