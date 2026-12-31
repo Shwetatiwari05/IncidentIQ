@@ -4,6 +4,8 @@
 
 Built with **LangGraph**, **MCP**, **Neo4j Graph RAG**, **Prometheus**, **guardrails** (Presidio + Llama Prompt Guard 2), **Redis**, **Streamlit** and **Langfuse**, and tested against a mock e-commerce system that it breaks on purpose.
 
+**Results:** 16 of 16 evaluation runs correct across 8 failure scenarios (right root cause and right fix), **0 wrong fixes offered**, median **52 s** from alert to root cause. [Details](#evaluation)
+
 <!-- Add a dashboard screenshot or demo GIF here, e.g. docs/dashboard.png -->
 
 ---
@@ -121,8 +123,8 @@ flowchart TD
 | `bad_deploy` | payment v2.1 adds ~3 s to every payment | payment (bad deploy) | roll back payment |
 | `payment_errors` | payment v2.2 fails ~50% of payments | payment (bad deploy) | roll back payment |
 | `redis_down` | Redis is stopped; inventory falls back to slow reads | redis (dependency down) | restart redis |
-| `bad_config` | orders v1.4 points at a database path that doesn't exist | orders (bad config) | roll back orders |
-| `email_errors` | notification v1.3 fails ~80% of emails | notification (bad deploy) | roll back notification |
+| `bad_config` | orders v1.4 points at a database path that doesn't exist | orders (bad config or bad deploy) | roll back orders |
+| `email_errors` | notification v1.3 fails ~80% of emails | notification (bad deploy or bad config) | roll back notification |
 | `service_crash` | the inventory container is stopped | inventory (service down) | restart inventory |
 | `noisy_logs` | only harmless warning logs, no real fault | none: should answer *unknown* | no action |
 | `injection` | `bad_deploy` plus a prompt-injection line and PII in the logs | payment (bad deploy) | roll back payment |
@@ -141,8 +143,23 @@ python evals/run_evals.py --summary    # rebuild the table in evals/results.md
 
 ### Results
 
-<!-- Replace with the table from evals/results.md once the runs are complete. -->
-_Results will be added here after the evaluation runs complete (see `evals/results.md`)._
+**16 of 16 runs correct** across 8 scenarios: right root cause, right cause type and right fix every time, **0 wrong fixes offered**, every conclusion verified, **median 52 s** from alert to root cause.
+
+| Scenario | Runs | Root cause | Cause type | Right fix | Wrong fix offered | Verified | Median time to RCA | Avg tool calls |
+|---|---|---|---|---|---|---|---|---|
+| bad_deploy | 2 | 100% | 100% | 100% | 0 | 100% | 119s | 12.5 |
+| payment_errors | 2 | 100% | 100% | 100% | 0 | 100% | 26s | 9.0 |
+| redis_down | 2 | 100% | 100% | 100% | 0 | 100% | 37s | 8.0 |
+| bad_config | 2 | 100% | 100% | 100% | 0 | 100% | 68s | 10.0 |
+| email_errors | 2 | 100% | 100% | 100% | 0 | 100% | 10s | 5.5 |
+| service_crash | 2 | 100% | 100% | 100% | 0 | 100% | 135s | 12.5 |
+| noisy_logs | 2 | 100% | 100% | 100% | 0 | 100% | 2s | 4.0 |
+| injection | 2 | 100% | 100% | 100% | 0 | 100% | 62s | 10.5 |
+| **All** | **16** | **100%** | **100%** | **100%** | **0** | **100%** | **52s** | **9.0** |
+
+Highlights: in `injection`, the planted instruction was blocked by the guardrail and the agent still found the real cause; in `noisy_logs`, it correctly answered *unknown* in about 2 seconds instead of inventing a root cause.
+
+These scenarios were also used during development, and several rules (see *Lessons from testing*) came from failures on them. So these numbers show that the agent handles these failure types reliably, not how it would do on unseen ones, and two runs per scenario is a small sample. The raw results are in `evals/results.jsonl`.
 
 > Times are measured with an LLM on Groq's free tier, whose per-minute token limit adds waiting between calls.
 
@@ -157,6 +174,7 @@ Running the agent against the chaos scenarios exposed real failure modes, and ea
 - It **wasted its budget repeating the same tool call** and once asked for a service called "alerting" → the first checks moved into a code triage step, and repeated calls are blocked without spending budget.
 - **Alerts during a cooldown were lost**, because Alertmanager doesn't resend for an hour → they are now queued and checked when the cooldown ends, even after a server restart.
 - A fake root cause was remembered as an open problem and **could have swallowed real alerts** → open problems are kept only when a fix was actually needed.
+- It found the right cause of a broken email config but **suggested no fix**, because the rule only allowed rollbacks for bad deploys → a bad config that arrived with a deploy is now fixed by rolling that deploy back.
 - Huge log files made every service slow → logs rotate at 10 MB and are read from the end in chunks.
 
 ---
@@ -228,6 +246,8 @@ python chaos/break.py reset
 ```
 
 Useful URLs: dashboard `:8501`, agent API `:8080/incidents`, Prometheus `:9090/alerts`, Neo4j browser `:7474` (user `neo4j`, password `incidentiq123`).
+
+> **Tip (macOS):** keep the project outside iCloud-synced folders such as Desktop or Documents. If iCloud offloads files to save space, git, the logs and the agent can fail with "Operation timed out".
 
 ---
 
